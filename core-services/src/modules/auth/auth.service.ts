@@ -1,0 +1,382 @@
+// core-services/src/modules/auth/auth.service.ts
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+  BadRequestException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { User } from '../users/entities/user.entity';
+import { Repository } from 'typeorm';
+import { RefreshToken } from './entities/refreshToken.entity';
+import * as bcrypt from 'bcrypt';
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
+import { Roles } from './enums/user.role.enum';
+import { RedisService } from '../../config/redis/redis.service';
+import { SmsService } from '../sms/sms.service';
+
+@Injectable()
+export class AuthService {
+  private readonly REFRESH_TOKEN_EXPIRE: number;
+
+  constructor(
+    private readonly jwtService: JwtService,
+    private config: ConfigService,
+    @InjectRepository(User) private readonly userRepo: Repository<User>,
+    @InjectRepository(RefreshToken)
+    private readonly refreshTokenRepo: Repository<RefreshToken>,
+    private readonly redis: RedisService,
+    private readonly smsService: SmsService,
+  ) {
+    const rawExpire = this.config.get<string>('JWT_REFRESH_TOKEN_EXPIRES_IN', '30d');
+    this.REFRESH_TOKEN_EXPIRE = this.parseExpireTime(rawExpire);
+  }
+
+  // ============================================
+  // 🛠️ متد تبدیل زمان
+  // ============================================
+  private parseExpireTime(value: string): number {
+    if (!value) return 30 * 24 * 60 * 60; // 30 روز پیش‌فرض
+
+    // اگر عدد خالص بود
+    if (/^\d+$/.test(value)) {
+      return Number(value);
+    }
+
+    // اگر با 'd' بود (مثلاً 30d)
+    if (value.endsWith('d')) {
+      const days = Number(value.replace('d', ''));
+      return days * 24 * 60 * 60;
+    }
+
+    // اگر با 'h' بود (مثلاً 24h)
+    if (value.endsWith('h')) {
+      const hours = Number(value.replace('h', ''));
+      return hours * 60 * 60;
+    }
+
+    // اگر با 'm' بود (مثلاً 60m)
+    if (value.endsWith('m')) {
+      const minutes = Number(value.replace('m', ''));
+      return minutes * 60;
+    }
+
+    return 30 * 24 * 60 * 60; // پیش‌فرض
+  }
+
+  // ============================================
+  // 📝 REGISTER
+  // ============================================
+  async register(mobile: string, password: string, role: Roles = Roles.USER) {
+    const existingMobile = await this.findUserByMobile(mobile);
+    if (existingMobile) {
+      throw new ConflictException('شماره موبایل از قبل وجود دارد!');
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 12);
+    const user = this.userRepo.create({
+      phone: mobile,
+      password: hashedPassword,
+      role,
+    });
+
+    return this.userRepo.save(user);
+  }
+
+  // ============================================
+  // 🔐 VALIDATE USER
+  // ============================================
+  async validateUser(mobile: string, password: string) {
+    const user = await this.userRepo.findOne({
+      where: { phone: mobile },
+    });
+    if (!user) {
+      throw new NotFoundException('نام کاربری یا رمزعبور معتبر نیست!');
+    }
+
+    const isValidPassword = await bcrypt.compare(password, user.password);
+    if (!isValidPassword) {
+      throw new UnauthorizedException('نام کاربری یا رمزعبور معتبر نیست!');
+    }
+
+    return user;
+  }
+
+  // ============================================
+  // 🔑 LOGIN
+  // ============================================
+  async login(
+    user: User,
+    deviceInfo?: { deviceId?: string; userAgent?: string; ipAddress?: string },
+  ) {
+    const payload = { sub: user.id, role: user.role };
+
+    const accessToken = this.jwtService.sign(payload, {
+      secret: this.config.get('JWT_ACCESS_TOKEN_SECRET_KEY'),
+      expiresIn: this.config.get('JWT_ACCESS_TOKEN_EXPIRES_IN', '15m'),
+    });
+
+    const refreshToken = this.jwtService.sign(
+      { sub: payload.sub },
+      {
+        secret: this.config.get('JWT_REFRESH_TOKEN_SECRET_KEY'),
+        expiresIn: this.config.get('JWT_REFRESH_TOKEN_EXPIRES_IN', '30d'),
+      },
+    );
+
+    const hashedToken = await bcrypt.hash(refreshToken, 12);
+
+    const expiresInSeconds = this.REFRESH_TOKEN_EXPIRE;
+    const expiresAt = new Date(Date.now() + expiresInSeconds * 1000);
+
+
+    const refreshTokenEntity = this.refreshTokenRepo.create({
+      hashedToken,
+      user,
+      deviceId: deviceInfo?.deviceId,
+      userAgent: deviceInfo?.userAgent,
+      ipAddress: deviceInfo?.ipAddress,
+      expiresAt,
+      isRevoked: false,
+    });
+    await this.refreshTokenRepo.save(refreshTokenEntity);
+
+    await this.redis.setex(
+      `refresh_token:${user.id}:${refreshTokenEntity.id}`,
+      this.REFRESH_TOKEN_EXPIRE,
+      hashedToken,
+    );
+
+    return {
+      accessToken,
+      refreshToken,
+      user: {
+        id: user.id,
+        mobile: user.phone,
+        role: user.role,
+      },
+    };
+  }
+
+  // ============================================
+  // 🔄 REFRESH TOKENS
+  // ============================================
+  async refreshTokens(providedRefreshToken: string) {
+    let payload: any;
+    try {
+      payload = this.jwtService.verify(providedRefreshToken, {
+        secret: this.config.get('JWT_REFRESH_TOKEN_SECRET_KEY'),
+      });
+    } catch (error) {
+      throw new UnauthorizedException('Invalid refresh token!');
+    }
+
+    const userId = payload.sub;
+
+    const keys = await this.redis.keys(`refresh_token:${userId}:*`);
+
+    for (const key of keys) {
+      const hashedToken = await this.redis.get(key);
+      if (hashedToken) {
+        const isValid = await bcrypt.compare(providedRefreshToken, hashedToken);
+        if (isValid) {
+          const tokenId = Number(key.split(':')[2]);
+
+          const tokenEntity = await this.refreshTokenRepo.findOne({
+            where: { id: tokenId, isRevoked: false },
+            relations: ['user'],
+          });
+
+          if (tokenEntity && tokenEntity.expiresAt > new Date()) {
+            tokenEntity.isRevoked = true;
+            tokenEntity.revokedAt = new Date();
+            await this.refreshTokenRepo.save(tokenEntity);
+
+            await this.redis.del(key);
+
+            return this.generateNewTokens(tokenEntity.user);
+          }
+        }
+      }
+    }
+
+    const tokens = await this.refreshTokenRepo
+      .createQueryBuilder('rt')
+      .leftJoinAndSelect('rt.user', 'user')
+      .where('rt.user = :userId', { userId })
+      .andWhere('rt.isRevoked = :isRevoked', { isRevoked: false })
+      .andWhere('rt.expiresAt > :now', { now: new Date() })
+      .getMany();
+
+    if (!tokens.length) {
+      throw new UnauthorizedException('No valid refresh token found!');
+    }
+
+    for (const rt of tokens) {
+      const match = await bcrypt.compare(providedRefreshToken, rt.hashedToken);
+      if (match) {
+        rt.isRevoked = true;
+        rt.revokedAt = new Date();
+        await this.refreshTokenRepo.save(rt);
+        await this.redis.del(`refresh_token:${userId}:${rt.id}`);
+        return this.generateNewTokens(rt.user);
+      }
+    }
+
+    throw new UnauthorizedException('Invalid refresh token!');
+  }
+
+  // ============================================
+  // 🆕 GENERATE NEW TOKENS
+  // ============================================
+  private async generateNewTokens(user: User) {
+    const payload = { sub: user.id, role: user.role };
+
+    const newAccessToken = this.jwtService.sign(payload, {
+      secret: this.config.get('JWT_ACCESS_TOKEN_SECRET_KEY'),
+      expiresIn: this.config.get('JWT_ACCESS_TOKEN_EXPIRES_IN', '15m'),
+    });
+
+    const newRefreshToken = this.jwtService.sign(
+      { sub: payload.sub },
+      {
+        secret: this.config.get('JWT_REFRESH_TOKEN_SECRET_KEY'),
+        expiresIn: this.config.get('JWT_REFRESH_TOKEN_EXPIRES_IN', '30d'),
+      },
+    );
+
+    const hashedToken = await bcrypt.hash(newRefreshToken, 12);
+
+    const expiresInSeconds = this.REFRESH_TOKEN_EXPIRE;
+    const expiresAt = new Date(Date.now() + expiresInSeconds * 1000);
+
+    const refreshTokenEntity = this.refreshTokenRepo.create({
+      hashedToken,
+      user,
+      expiresAt,
+      isRevoked: false,
+    });
+    await this.refreshTokenRepo.save(refreshTokenEntity);
+
+    await this.redis.setex(
+      `refresh_token:${user.id}:${refreshTokenEntity.id}`,
+      this.REFRESH_TOKEN_EXPIRE,
+      hashedToken,
+    );
+
+    return {
+      newAccessToken,
+      newRefreshToken,
+    };
+  }
+
+  // ============================================
+  // 🚪 LOGOUT
+  // ============================================
+  async logout(userId: number, refreshToken?: string) {
+    if (refreshToken) {
+      const tokens = await this.refreshTokenRepo
+        .createQueryBuilder('rt')
+        .where('rt.user = :userId', { userId })
+        .andWhere('rt.isRevoked = :isRevoked', { isRevoked: false })
+        .getMany();
+
+      for (const rt of tokens) {
+        const match = await bcrypt.compare(refreshToken, rt.hashedToken);
+        if (match) {
+          rt.isRevoked = true;
+          rt.revokedAt = new Date();
+          await this.refreshTokenRepo.save(rt);
+          await this.redis.del(`refresh_token:${userId}:${rt.id}`);
+          break;
+        }
+      }
+    } else {
+      await this.logoutAllDevices(userId);
+    }
+  }
+
+  async logoutAllDevices(userId: number) {
+    await this.refreshTokenRepo
+      .createQueryBuilder()
+      .update(RefreshToken)
+      .set({ isRevoked: true, revokedAt: () => 'NOW()' })
+      .where('userId = :id', { id: userId })
+      .execute();
+
+    const keys = await this.redis.keys(`refresh_token:${userId}:*`);
+    for (const key of keys) {
+      await this.redis.del(key);
+    }
+  }
+
+  // ============================================
+  // 📋 FIND USER METHODS
+  // ============================================
+  async findUserById(userId: number) {
+    return this.userRepo.findOne({ where: { id: userId } });
+  }
+
+  async findUserByMobile(mobile: string) {
+    return this.userRepo.findOne({ where: { phone: mobile } });
+  }
+
+  // ============================================
+  // 📱 VERIFY LOGIN OTP
+  // ============================================
+  async verifyLoginOtp(
+    mobile: string,
+    otpCode: string,
+    fullName?: string,
+    deviceInfo?: { deviceId?: string; userAgent?: string; ipAddress?: string },
+  ) {
+    try {
+      const isValid = await this.smsService.verifyCode(mobile, otpCode);
+
+      if (!isValid) {
+        throw new BadRequestException('کد OTP نامعتبر یا منقضی شده است');
+      }
+
+      await this.smsService.deleteCodeFromRedis(mobile);
+
+      let user = await this.userRepo.findOne({ where: { phone: mobile } });
+      let isNewUser = false;
+
+      if (!user) {
+        user = await this.registerWithOtp(mobile, fullName);
+        isNewUser = true;
+      } else {
+        if (!user.isPhoneVerified) {
+          user.isPhoneVerified = true;
+          await this.userRepo.save(user);
+        }
+      }
+
+      const tokens = await this.login(user, deviceInfo);
+
+      return {
+        ...tokens,
+        isNewUser,
+      };
+    } catch (error) {
+      console.error('❌ Error in verifyLoginOtp:', error);
+      throw error;
+    }
+  }
+
+  // ============================================
+  // 🔐 REGISTER WITH OTP
+  // ============================================
+  private async registerWithOtp(mobile: string, fullName?: string): Promise<User> {
+    const user = this.userRepo.create({
+      phone: mobile,
+      fullName: fullName || `User_${mobile.slice(-4)}`,
+      isPhoneVerified: true,
+      role: Roles.USER,
+    });
+
+    return this.userRepo.save(user);
+  }
+}
